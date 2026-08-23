@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.tables import ActionAudit, PendingAction, utcnow
+from app.models.tables import ActionAudit, PendingAction, ScheduledJob, utcnow
 
 PENDING_TTL = timedelta(minutes=15)
 
@@ -224,6 +224,20 @@ async def resolve_action(
             summary=result_summary or action.preview,
         )
     )
+    if action.workflow_run_id:
+        # A run parked on this approval has no other way to learn the decision.
+        # Queue the wake-up here rather than importing the engine, which would
+        # be circular.
+        session.add(
+            ScheduledJob(
+                user_id=action.user_id,
+                job_type="resume_workflow",
+                payload={"workflow_run_id": action.workflow_run_id},
+                run_at=utcnow(),
+                status="scheduled",
+                workflow_run_id=action.workflow_run_id,
+            )
+        )
     await session.commit()
     await session.refresh(action)
     return action

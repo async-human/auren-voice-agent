@@ -19,7 +19,7 @@ The invariants worth stating, because the demo depends on them:
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -47,6 +47,52 @@ TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
 # Guards against a definition whose branches cycle. Generous enough that no
 # honest workflow reaches it.
 MAX_STEPS_PER_ADVANCE = 100
+
+RESUME_JOB_TYPE = "resume_workflow"
+
+
+def _as_utc(value: "datetime | None") -> "datetime | None":
+    """SQLite hands back naive datetimes; comparisons must not depend on backend."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+
+async def schedule_resume(
+    session: AsyncSession, run: WorkflowRun, when: "datetime"
+) -> None:
+    """Queue a background wake-up for a parked run.
+
+    Without this a run that parks on a retry backoff or an external wait sits
+    until something else happens to call `advance`. Deduplicated per run so a
+    step that parks repeatedly does not pile up jobs.
+    """
+    from app.models.tables import ScheduledJob
+
+    existing = await session.scalar(
+        select(ScheduledJob).where(
+            ScheduledJob.workflow_run_id == run.id,
+            ScheduledJob.job_type == RESUME_JOB_TYPE,
+            ScheduledJob.status == "scheduled",
+        )
+    )
+    if existing is not None:
+        # Keep the earlier wake-up; it will re-park if it is still too soon.
+        existing.run_at = min(_as_utc(existing.run_at) or when, when)
+        return
+    session.add(
+        ScheduledJob(
+            user_id=run.user_id,
+            job_type=RESUME_JOB_TYPE,
+            payload={"workflow_run_id": run.id, "message": run.goal},
+            run_at=when,
+            status="scheduled",
+            workflow_run_id=run.id,
+        )
+    )
 
 
 class WorkflowEngineError(Exception):
@@ -168,6 +214,7 @@ async def _apply_failure(
         row.resume_at = utcnow() + timedelta(
             seconds=step.retry_backoff_seconds * row.attempts
         )
+        await schedule_resume(session, run, row.resume_at)
         await session.commit()
         await _record(
             session,
@@ -279,32 +326,38 @@ async def advance(
 
         # A parked step stays parked until its awaited event lands.
         if row.status in PAUSED_STEP_STATUSES:
-            if row.resume_at is not None and row.resume_at > utcnow():
+            resume_at = _as_utc(row.resume_at)
+            if resume_at is not None and resume_at > utcnow():
                 return run
             if row.status == "awaiting_approval":
                 resolved = await _resolve_awaited_approval(session, row)
                 if resolved is None:
                     return run
                 approved, note = resolved
-                if not approved:
-                    row.status = "completed"
-                    row.summary = note
-                    row.completed_at = utcnow()
-                    merged = dict(state)
-                    merged["approval_declined"] = True
-                    merged["approval_note"] = note
-                    run.context = merged
-                    await session.commit()
-                    await _record(
-                        session, run, step, event_type="step_declined", summary=note
-                    )
-                    start_index = definition.index_of(step.key) + 1
-                    continue
-                row.status = "pending"
-                state["approval_declined"] = False
+                # The step's own work finished when it proposed the approval;
+                # re-running it here would propose a second one and loop. Either
+                # decision therefore completes the step and moves on, with the
+                # outcome left in state for later steps to branch on.
+                row.status = "completed"
+                row.summary = note
+                row.completed_at = utcnow()
+                merged = dict(state)
+                merged["approval_declined"] = not approved
+                merged["approval_note"] = note
+                run.context = merged
+                await session.commit()
+                await _record(
+                    session,
+                    run,
+                    step,
+                    event_type="step_approved" if approved else "step_declined",
+                    summary=note,
+                )
+                start_index = definition.index_of(step.key) + 1
+                continue
 
         if row.status == "pending" and row.resume_at is not None:
-            if row.resume_at > utcnow():
+            if (_as_utc(row.resume_at) or utcnow()) > utcnow():
                 return run
             row.resume_at = None
 
@@ -422,6 +475,8 @@ async def advance(
                 else "awaiting_input"
             )
             run.awaiting_reason = outcome.awaiting_reason or outcome.summary or None
+            if outcome.resume_at is not None:
+                await schedule_resume(session, run, outcome.resume_at)
             await session.commit()
             await _record(
                 session,

@@ -256,11 +256,51 @@ async def handle_morning_brief(
         )
 
 
+
+async def handle_resume_workflow(
+    session: AsyncSession,
+    job: ScheduledJob,
+    *,
+    api_settings: Settings | None,
+    http: httpx.AsyncClient | None,
+) -> None:
+    """Wake a parked engine-driven run.
+
+    The engine decides whether the wait is actually over; this handler only
+    provides the heartbeat, so an early wake-up simply re-parks.
+    """
+    from app.workflows import engine as workflow_engine
+
+    run_id = str((job.payload or {}).get("workflow_run_id") or "").strip()
+    if not run_id:
+        raise RuntimeError("resume_workflow job has no workflow_run_id.")
+    if api_settings is None or http is None:
+        raise RuntimeError("Resuming a workflow needs the API HTTP client.")
+
+    run = await workflow_engine.resume_run(
+        session, run_id=run_id, settings=api_settings, http=http
+    )
+    if run is None:
+        logger.info("Resume job %s references unknown run %s", job.id, run_id)
+        return
+    if run.status in workflow_engine.TERMINAL_RUN_STATUSES:
+        await _notify(
+            session,
+            job,
+            kind="workflow_finished",
+            title=run.goal[:300],
+            body=run.result_summary or f"Workflow {run.status}.",
+            api_settings=api_settings,
+            http=http,
+        )
+
+
 HANDLERS = {
     "follow_up_reminder": handle_follow_up,
     "custom": handle_follow_up,
     "email_reply_check": handle_email_reply_check,
     "morning_brief": handle_morning_brief,
+    "resume_workflow": handle_resume_workflow,
 }
 
 
