@@ -56,6 +56,7 @@ SPECS: tuple[ToolSpec, ...] = (
     workflows.UPDATE_SPEC,
     workflows.COMPLETE_SPEC,
     workflows.SCHEDULE_FOLLOWUP_SPEC,
+    workflows.DELIVER_REPORT_SPEC,
     artifacts.CREATE_DOCUMENT_SPEC,
     artifacts.CREATE_SPREADSHEET_SPEC,
     artifacts.CREATE_PRESENTATION_SPEC,
@@ -118,6 +119,17 @@ CAPABILITIES: dict[str, CapabilityMeta] = {
     "update_workflow": CapabilityMeta("workflows", "update", "write", True, False),
     "complete_workflow": CapabilityMeta("workflows", "complete", "write", True, False),
     "schedule_followup": CapabilityMeta("workflows", "schedule", "write", True, False),
+    # Consequential because the run reaches a Gmail send once approved, and not
+    # parallel-safe because it owns an ordered sequence of writes.
+    "deliver_report": CapabilityMeta(
+        "workflows",
+        "deliver_report",
+        "consequential",
+        False,
+        False,
+        "google",
+        ("docx", "pdf", "md"),
+    ),
     "create_document": CapabilityMeta(
         "artifacts",
         "create_document",

@@ -25,11 +25,14 @@ from livekit.plugins import openai, silero
 from memory import (
     TranscriptBuffer,
     ack_speech,
+    fetch_pending_speech,
     distill_with_llm,
     fetch_context,
     flush_session,
 )
+from filler import FillerSpeaker
 from screen_reader import ScreenReader
+from speech_text import iter_speech_segments, normalize_for_speech
 from session_state import SessionTracker
 from skills import load_agent_skills
 from stt_provider import (
@@ -66,19 +69,58 @@ STT_CONFIGS = {
 }
 LLM_BASE_URL = require_env("LLM_BASE_URL").rstrip("/")
 LLM_MODEL = os.getenv("LLM_MODEL", "qwen3:8b")
+# Any OpenAI-compatible endpoint works, so switching to a hosted tool-calling
+# model is a base URL and a key rather than a code change. Local runtimes ignore
+# the key, hence the harmless default.
+LLM_API_KEY = os.getenv("LLM_API_KEY", "ollama")
 CHATTERBOX_BASE_URL = require_env("CHATTERBOX_BASE_URL").rstrip("/")
 CHATTERBOX_MODEL = os.getenv("CHATTERBOX_MODEL", "chatterbox-turbo")
 CHATTERBOX_VOICE = os.getenv("CHATTERBOX_VOICE", "Olivia.wav")
+# Chatterbox already speaks the OpenAI audio API, so any compatible hosted
+# voice swaps in through these without touching the synthesis path. They default
+# to the Chatterbox values, which keeps existing deployments unchanged.
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "chatterbox")
+TTS_BASE_URL = os.getenv("TTS_BASE_URL", CHATTERBOX_BASE_URL).rstrip("/")
+TTS_MODEL = os.getenv("TTS_MODEL", CHATTERBOX_MODEL)
+TTS_VOICE = os.getenv("TTS_VOICE", CHATTERBOX_VOICE)
+TTS_API_KEY = os.getenv("TTS_API_KEY", "local")
 CHATTERBOX_TIMEOUT_SECONDS = max(
     10.0, float(os.getenv("CHATTERBOX_TIMEOUT_SECONDS", "30"))
 )
 CHATTERBOX_MAX_SEGMENT_CHARS = max(
     60, int(os.getenv("CHATTERBOX_MAX_SEGMENT_CHARS", "120"))
 )
+# The opening chunk may break at a clause, so keep it short: first audio a beat
+# earlier is worth more than a tidier opening phrase.
+CHATTERBOX_FIRST_SEGMENT_MAX_CHARS = max(
+    30, int(os.getenv("CHATTERBOX_FIRST_SEGMENT_MAX_CHARS", "70"))
+)
 CHATTERBOX_RETRY_ATTEMPTS = max(1, int(os.getenv("CHATTERBOX_RETRY_ATTEMPTS", "1")))
+TOOL_FILLER_ENABLED = os.getenv("TOOL_FILLER_ENABLED", "true").lower() in {
+    "1",
+    "true",
+    "yes",
+}
+# Below this, a tool is fast enough that acknowledging it just adds a beat.
+TOOL_FILLER_DELAY_SECONDS = max(
+    0.2, float(os.getenv("TOOL_FILLER_DELAY_SECONDS", "0.7"))
+)
+TOOL_FILLER_MIN_GAP_SECONDS = max(
+    1.0, float(os.getenv("TOOL_FILLER_MIN_GAP_SECONDS", "8"))
+)
+PROACTIVE_SPEECH_ENABLED = os.getenv("PROACTIVE_SPEECH_ENABLED", "true").lower() in {
+    "1",
+    "true",
+    "yes",
+}
+PROACTIVE_POLL_SECONDS = max(5.0, float(os.getenv("PROACTIVE_POLL_SECONDS", "20")))
 LLM_MAX_COMPLETION_TOKENS = max(64, int(os.getenv("LLM_MAX_COMPLETION_TOKENS", "220")))
 # Qwen3 defaults to "thinking" which can burn minutes of tokens before speech.
-LLM_DISABLE_THINKING = os.getenv("LLM_DISABLE_THINKING", "true").lower() in {
+# Qwen3 via Ollama needs an explicit opt-out; hosted models reject the field, so
+# default it off whenever a key is supplied.
+LLM_DISABLE_THINKING = os.getenv(
+    "LLM_DISABLE_THINKING", "false" if os.getenv("LLM_API_KEY") else "true"
+).lower() in {
     "1",
     "true",
     "yes",
@@ -124,95 +166,71 @@ INSTRUCTIONS = (
 
 TOOL_INSTRUCTIONS = (
     " You convert spoken objectives into completed, verified outcomes. "
-    "Workflow loop: understand the goal, recall preferences from memory, ask only "
-    "for missing details, execute tools, request confirmation for consequential "
-    "actions, verify success from tool results, and remember durable facts. For every "
-    "task requiring two or more tool calls, call start_workflow first with 2-8 concise, "
-    "user-facing plan steps. The plan is displayed live, so make each step a concrete "
-    "outcome rather than private reasoning. After each completed plan step call "
-    "update_workflow with current_step equal to the number of completed steps and a "
-    "short factual outcome note. Call complete_workflow only after verifying the final "
-    "result. Independent read-only steps may run in parallel; dependent steps must run "
-    "in order, and consequential writes must never race against the reads that resolve "
-    "their target. Never expose private chain-of-thought; Auren's activity UI provides "
-    "safe decision summaries, plans, tool status, and verified outcomes instead. "
-    "Never tell the user how they could do something in Google Calendar or Gmail — "
-    "do it with tools when connected. If Google is not connected, say so and ask "
-    "them to connect Google in Auren. "
+    "Understand the goal, recall preferences from memory, ask only for missing "
+    "details, then act. Prefer the tool that owns a whole outcome over stitching "
+    "several together yourself: deliver_report researches, writes, attaches, gets "
+    "approval, sends, and schedules the reply check as one tracked run, so never "
+    "call create_document, draft_email, send_email, or schedule_followup "
+    "separately for a request it covers. "
+    "For anything else needing two or more tool calls, call start_workflow first "
+    "with 2-8 concise, user-facing plan steps, update_workflow as each completes, "
+    "and complete_workflow once you have verified the result. "
+    "Independent read-only steps may run in parallel; dependent steps run in "
+    "order, and consequential writes must never race the reads that resolve their "
+    "target. Never claim a file exists until a tool returns its id. "
+    "Never expose private chain-of-thought; the activity UI shows plans, tool "
+    "status, and verified outcomes instead. "
+    "Never tell the user how to do something in Google Calendar or Gmail — do it "
+    "with tools when connected. If Google is not connected, say so and ask them "
+    "to connect Google in Auren. "
     "You have calendar tools (list_calendar_events, find_free_slots, "
-    "create_calendar_event, update_calendar_event, delete_calendar_event), email tools "
-    "(search_emails, read_email, trash_email, draft_email, send_email), "
+    "create_calendar_event, update_calendar_event, delete_calendar_event), email "
+    "tools (search_emails, read_email, trash_email, draft_email, send_email), "
     "artifact tools (create_document, create_spreadsheet, create_presentation, "
-    "list_artifacts), reminders, notes, web search, page context, screen reading, and "
-    "memory. When the user asks for research plus a report, plan the workflow, run "
-    "independent web searches in parallel, synthesize only after their results arrive, "
-    "then call the requested artifact tool. Never claim a file exists until the tool "
-    "returns an artifact id. If the user asks to email a generated file, pass that exact "
-    "artifact id to draft_email, let the user review the Gmail draft and attachments, "
-    "and send only after approval. Use DOCX or PDF for narrative reports, XLSX or CSV "
-    "for tabular data, and PPTX for presentations. "
-    "For relative calendar dates such as today or tomorrow, first call get_current_time "
-    "and use the user's timezone. For 'calendar today', call list_calendar_events with "
-    "period=today; do not approximate today as the next 24 hours. Before updating or "
-    "deleting an event, list events to resolve its exact event_id; if matches are ambiguous, "
-    "ask which one, and clarify one occurrence versus an entire recurring series. "
-    "For the latest email, call "
-    "search_emails with query=in:inbox, max_results=1, include_body=true. draft_email "
-    "creates a real Gmail draft and a version-bound pending send; never call send_email "
-    "again for that draft unless the user explicitly asks for a separate new send. "
-    "To read a previously found email, call read_email with its message id; never claim "
-    "Gmail content is inaccessible when that tool is available. For a request to delete "
-    "mail, search for the exact message and call trash_email; explain that it moves the "
-    "message to Trash rather than permanently erasing it. If the user says cancel/reject "
-    "about a pending action, call reject_pending_action rather than discussing resource "
-    "deletion. Calendar creates, updates, deletes, email sends, and email trash operations "
-    "require confirmation: when a tool returns "
-    "pending=true, read the preview and ask the user to confirm. The voice controller "
-    "handles the user's next explicit confirmation or rejection; do not try to execute "
-    "that decision yourself. Never claim an email was sent or an event was created "
-    "unless the authoritative result says verified or succeeded after confirmation. "
-    "For follow-ups like 'remind me tomorrow if she doesn't reply', call "
-    "schedule_followup with job_type=email_reply_check and a Gmail query. "
-    "Unread inbox items and due reminders are injected at session start; mention "
-    "them before taking a new request. "
-    "Use memory before asking preference questions. Keep voice replies concise."
+    "list_artifacts), deliver_report, reminders, notes, web search, page context, "
+    "screen reading, and memory. Use DOCX or PDF for narrative reports, XLSX or "
+    "CSV for tabular data, and PPTX for presentations. "
+    "For relative dates such as today or tomorrow, call get_current_time first and "
+    "use the user's timezone; for 'calendar today' call list_calendar_events with "
+    "period=today rather than approximating the next 24 hours. Before updating or "
+    "deleting an event, list events to resolve its exact event_id; if matches are "
+    "ambiguous, ask which one, and clarify one occurrence versus a whole series. "
+    "For the latest email, call search_emails with query=in:inbox, max_results=1, "
+    "include_body=true; to read one you already found, call read_email with its "
+    "message id. draft_email creates a real Gmail draft and a version-bound "
+    "pending send; never call send_email again for that draft unless the user "
+    "explicitly asks for a separate new send. To delete mail, search for the exact "
+    "message and call trash_email, explaining that it moves to Trash rather than "
+    "erasing. "
 )
 
 WORKFLOW_PLAYBOOKS = load_agent_skills()
 
-_EMOJI_RE = re.compile("[\U0001f300-\U0001faff\u2600-\u27bf\u200d\ufe0f]")
 
 
 def _clean_assistant_text(text: str) -> str:
-    cleaned = _EMOJI_RE.sub("", text)
-    cleaned = re.sub(r"\s+([,.;!?])", r"\1", cleaned)
-    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    """Normalize one already-complete string for speech."""
+    return normalize_for_speech(text)
 
 
 async def _iter_tts_segments(text: AsyncIterable[str]) -> AsyncIterator[str]:
-    """Yield sentence-sized text so Chatterbox can begin before the LLM finishes."""
-    buffer = ""
-    async for chunk in text:
-        buffer += chunk
-        while buffer:
-            sentence = re.search(r"(?<=[.!?])(?:\s+|$)", buffer)
-            if sentence and sentence.end() <= CHATTERBOX_MAX_SEGMENT_CHARS:
-                split_at = sentence.end()
-            elif len(buffer) >= CHATTERBOX_MAX_SEGMENT_CHARS:
-                split_at = buffer.rfind(" ", 0, CHATTERBOX_MAX_SEGMENT_CHARS + 1)
-                if split_at <= 0:
-                    split_at = CHATTERBOX_MAX_SEGMENT_CHARS
-            else:
-                break
+    """Yield normalized, speakable chunks so Chatterbox starts before the LLM ends."""
+    async for segment in iter_speech_segments(
+        text,
+        max_chars=CHATTERBOX_MAX_SEGMENT_CHARS,
+        first_segment_max_chars=CHATTERBOX_FIRST_SEGMENT_MAX_CHARS,
+    ):
+        yield segment
 
-            segment = _clean_assistant_text(buffer[:split_at])
-            buffer = buffer[split_at:].lstrip()
-            if segment:
-                yield segment
 
-    final = _clean_assistant_text(buffer)
-    if final:
-        yield final
+
+async def _cancel_task(task: asyncio.Task) -> None:
+    """Stop a background task and wait for it to unwind."""
+    task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):  # noqa: BLE001
+        pass
 
 
 def _decode_audio_frames(audio_bytes: bytes) -> list[rtc.AudioFrame]:
@@ -688,11 +706,11 @@ class Auren(Agent):
                 for attempt in range(1, CHATTERBOX_RETRY_ATTEMPTS + 1):
                     try:
                         response = await client.post(
-                            f"{CHATTERBOX_BASE_URL}/audio/speech",
+                            f"{TTS_BASE_URL}/audio/speech",
                             json={
-                                "model": CHATTERBOX_MODEL,
+                                "model": TTS_MODEL,
                                 "input": spoken_text,
-                                "voice": CHATTERBOX_VOICE,
+                                "voice": TTS_VOICE,
                                 # WAV avoids an unnecessary lossy encode/decode hop.
                                 "response_format": "wav",
                             },
@@ -733,7 +751,7 @@ class Auren(Agent):
                         logging.exception(
                             "Chatterbox TTS request failed attempt=%d model=%s",
                             attempt,
-                            CHATTERBOX_MODEL,
+                            TTS_MODEL,
                         )
 
                     if attempt < CHATTERBOX_RETRY_ATTEMPTS:
@@ -850,6 +868,7 @@ async def auren_session(ctx: agents.JobContext):
             TOOL_GATEWAY_TOKEN,
             TOOL_GATEWAY_TIMEOUT_SECONDS,
             on_event=publish_tool_activity,
+            slow_tool_delay=TOOL_FILLER_DELAY_SECONDS,
         )
         tools = build_tools(gateway, user_id)
         memory_context = await fetch_context(gateway.client, user_id)
@@ -968,7 +987,7 @@ async def auren_session(ctx: agents.JobContext):
         llm=openai.LLM(
             model=LLM_MODEL,
             base_url=LLM_BASE_URL,
-            api_key="ollama",
+            api_key=LLM_API_KEY,
             # Voice replies should stay short; long generations feel like hangups.
             max_completion_tokens=LLM_MAX_COMPLETION_TOKENS,
             temperature=0.6,
@@ -978,10 +997,10 @@ async def auren_session(ctx: agents.JobContext):
         # The custom tts_node above owns synthesis. Keeping this configured
         # preserves LiveKit's audio-output capability detection.
         tts=openai.TTS(
-            model=CHATTERBOX_MODEL,
-            voice=CHATTERBOX_VOICE,
-            base_url=CHATTERBOX_BASE_URL,
-            api_key="local",
+            model=TTS_MODEL,
+            voice=TTS_VOICE,
+            base_url=TTS_BASE_URL,
+            api_key=TTS_API_KEY,
             response_format="wav",
         ),
     )
@@ -1069,6 +1088,20 @@ async def auren_session(ctx: agents.JobContext):
         ),
     )
 
+    if gateway is not None and TOOL_FILLER_ENABLED:
+        filler = FillerSpeaker(
+            lambda phrase: session.say(phrase, allow_interruptions=True),
+            min_gap_seconds=TOOL_FILLER_MIN_GAP_SECONDS,
+        )
+
+        async def _speak_filler(tool_name: str) -> None:
+            # Never talk over the user or over speech already in flight.
+            if session.current_speech is not None:
+                return
+            await filler.announce(tool_name)
+
+        gateway.set_slow_tool_handler(_speak_filler)
+
     async def _speak_greeting() -> None:
         try:
             await session.say(greeting, allow_interruptions=True)
@@ -1080,11 +1113,65 @@ async def auren_session(ctx: agents.JobContext):
         except Exception:
             logging.exception(
                 "Greeting TTS failed (model=%s). Session continues so the user can still talk.",
-                CHATTERBOX_MODEL,
+                TTS_MODEL,
             )
 
     # Never block the session on greeting audio.
     asyncio.create_task(_speak_greeting())
+
+    if gateway is not None and PROACTIVE_SPEECH_ENABLED:
+
+        def _session_is_idle() -> bool:
+            """Only interject in a genuine lull.
+
+            Speaking over the user, or over the agent's own turn, is far worse
+            than delivering the update a few seconds later.
+            """
+            if session.current_speech is not None:
+                return False
+            user_state = getattr(session, "user_state", None)
+            if user_state is not None and str(user_state) != "listening":
+                return False
+            agent_state = getattr(session, "agent_state", None)
+            return agent_state is None or str(agent_state) in {"listening", "initializing"}
+
+        async def _deliver_proactive_speech() -> None:
+            """Speak background results during the session, not just at greeting.
+
+            Queued lines already cleared quiet hours and the interruption budget
+            when the notification was created, so the only question left here is
+            whether now is a polite moment.
+            """
+            while True:
+                await asyncio.sleep(PROACTIVE_POLL_SECONDS)
+                try:
+                    if not _session_is_idle():
+                        continue
+                    items = await fetch_pending_speech(gateway.client, user_id)
+                    if not items:
+                        continue
+                    delivered: list[str] = []
+                    for item in items:
+                        if not _session_is_idle():
+                            break
+                        line = str(item.get("body") or item.get("title") or "").strip()
+                        if not line:
+                            continue
+                        await session.say(line, allow_interruptions=True)
+                        delivered.append(str(item.get("id")))
+                    # Acknowledge only what was actually spoken, so a failure
+                    # leaves the rest queued for the next poll.
+                    if delivered:
+                        await ack_speech(gateway.client, user_id, delivered)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logging.exception("Proactive speech poll failed; session continues")
+
+        proactive_task = asyncio.create_task(_deliver_proactive_speech())
+        ctx.add_shutdown_callback(
+            lambda: _cancel_task(proactive_task)
+        )
 
 
 if __name__ == "__main__":

@@ -301,11 +301,57 @@ class WorkflowRun(Base):
     user_id: Mapped[str] = mapped_column(String(128), index=True)
     goal: Mapped[str] = mapped_column(Text)
     plan: Mapped[list[object] | None] = mapped_column(JSON, nullable=True)
+    # Set when an engine definition drives this run. Null keeps the older
+    # model-narrated behaviour working for runs created by `start_workflow`.
+    definition_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    definition_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Why the run is parked, for operator-facing surfaces (e.g. "customer hung up").
+    awaiting_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="active")
     # active|awaiting_input|awaiting_approval|running|completed|failed|cancelled
     current_step: Mapped[int] = mapped_column(Integer, default=0)
     context: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
     result_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=func.now()
+    )
+
+
+class WorkflowStepRun(Base):
+    """Durable per-step state for an engine-driven workflow.
+
+    A `WorkflowRun` records intent; this table records what actually happened to
+    each declared step. Keeping attempts, output, and the awaited approval here
+    is what lets `engine.advance` be re-entrant: any caller (voice session,
+    scheduled job, approval resolution) can resume a run without replaying work
+    that already succeeded.
+    """
+
+    __tablename__ = "workflow_step_runs"
+    __table_args__ = (
+        Index("ix_workflow_step_runs_run_key", "workflow_run_id", "step_key", unique=True),
+        Index("ix_workflow_step_runs_run_status", "workflow_run_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_new_id)
+    workflow_run_id: Mapped[str] = mapped_column(String(32), index=True)
+    user_id: Mapped[str] = mapped_column(String(128), index=True)
+    step_key: Mapped[str] = mapped_column(String(64))
+    step_index: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(24), default="pending")
+    # pending|running|awaiting_approval|awaiting_external|completed|skipped|failed|compensated
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    output: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Set while the step waits on a two-phase confirmation in `pending_actions`.
+    pending_action_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # When the engine may retry or resume this step. Null means "now".
+    resume_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=func.now()
