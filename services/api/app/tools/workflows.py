@@ -173,3 +173,80 @@ SCHEDULE_FOLLOWUP_SPEC = ToolSpec(
     args_model=ScheduleFollowupArgs,
     handler=schedule_followup,
 )
+
+
+class DeliverReportArgs(BaseModel):
+    """Everything the engine needs; the model supplies content, not sequence."""
+
+    report_title: str = Field(min_length=1, max_length=300)
+    report_markdown: str = Field(min_length=1, max_length=120_000)
+    recipient: str = Field(min_length=3, max_length=320)
+    email_subject: str = Field(min_length=1, max_length=500)
+    email_body: str = Field(min_length=1, max_length=20_000)
+    queries: list[str] = Field(default_factory=list, max_length=4)
+    report_format: Literal["docx", "pdf", "md"] = "docx"
+    reply_check_hours: int = Field(default=48, ge=1, le=24 * 30)
+
+
+async def deliver_report(context: ToolContext, args: DeliverReportArgs) -> ToolResult:
+    """Run the whole research-to-delivery procedure as one engine-driven run.
+
+    One tool call replaces the sequence the model used to be instructed to
+    perform by hand, so the ordering guarantees — document before attachment,
+    approval before send — come from code rather than from the prompt holding.
+    """
+    from app.workflows import engine as workflow_engine
+
+    run = await workflow_engine.start_run(
+        context.session,
+        user_id=context.user_id,
+        definition_key="report_delivery",
+        goal=f"Deliver '{args.report_title}' to {args.recipient}",
+        initial_state={
+            "report_title": args.report_title,
+            "report_markdown": args.report_markdown,
+            "report_format": args.report_format,
+            "recipient": args.recipient,
+            "email_subject": args.email_subject,
+            "email_body": args.email_body,
+            "queries": args.queries,
+            "reply_check_hours": args.reply_check_hours,
+        },
+    )
+    run = await workflow_engine.advance(
+        context.session, run, settings=context.settings, http=context.http
+    )
+    return ToolResult(
+        summary=_run_summary(run),
+        data={
+            "workflow_id": run.id,
+            "status": run.status,
+            "awaiting_reason": run.awaiting_reason,
+        },
+    )
+
+
+def _run_summary(run) -> str:
+    if run.status == "awaiting_approval":
+        return (
+            f"{run.awaiting_reason or 'Waiting for your approval.'} "
+            "Say confirm to send, or cancel to leave it as a draft."
+        )
+    if run.status == "failed":
+        return f"I could not finish that: {run.result_summary}"
+    if run.status == "completed":
+        return run.result_summary or "Done."
+    return f"Working on it — currently {run.status}."
+
+
+DELIVER_REPORT_SPEC = ToolSpec(
+    name="deliver_report",
+    description=(
+        "Research, write, and deliver a report by email in one step. Supply the "
+        "finished report body and the covering note; ordering, attachment, "
+        "approval, and the later reply check are handled for you. Never draft or "
+        "send the mail separately when using this."
+    ),
+    args_model=DeliverReportArgs,
+    handler=deliver_report,
+)

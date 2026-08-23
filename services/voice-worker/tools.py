@@ -812,6 +812,49 @@ def build_tools(gateway: ToolGateway, user_id: str) -> list:
         )
 
     @function_tool
+    async def deliver_report(
+        report_title: str,
+        report_markdown: str,
+        recipient: str,
+        email_subject: str,
+        email_body: str,
+        queries: list[str] | None = None,
+        report_format: str = "docx",
+        reply_check_hours: int = 48,
+    ) -> str:
+        """Research, write, and deliver a report by email as one tracked outcome.
+
+        Use this whenever the user wants a document produced and sent. Ordering,
+        attachment, approval, and the later reply check are handled for you, so
+        do not call create_document, draft_email, send_email, or schedule_followup
+        separately for the same request.
+
+        Args:
+            report_title: Title of the document to generate.
+            report_markdown: The finished report body in simple Markdown.
+            recipient: Email address to deliver it to.
+            email_subject: Subject line of the covering email.
+            email_body: Short covering note. The document is attached for you.
+            queries: Optional web searches to run first and cite.
+            report_format: docx, pdf, or md.
+            reply_check_hours: When to check whether they replied.
+        """
+        return await gateway.invoke(
+            "deliver_report",
+            user_id,
+            {
+                "report_title": report_title,
+                "report_markdown": report_markdown,
+                "recipient": recipient,
+                "email_subject": email_subject,
+                "email_body": email_body,
+                "queries": queries or [],
+                "report_format": report_format,
+                "reply_check_hours": reply_check_hours,
+            },
+        )
+
+    @function_tool
     async def create_document(
         title: str,
         content: str,
@@ -1041,6 +1084,7 @@ def build_tools(gateway: ToolGateway, user_id: str) -> list:
         trash_email,
         draft_email,
         send_email,
+        deliver_report,
         create_document,
         create_spreadsheet,
         create_presentation,

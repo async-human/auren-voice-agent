@@ -217,6 +217,7 @@ async def test_tool_listing_exposes_expected_tools(client: AsyncClient) -> None:
         "update_workflow",
         "complete_workflow",
         "schedule_followup",
+        "deliver_report",
         "create_document",
         "create_spreadsheet",
         "create_presentation",
