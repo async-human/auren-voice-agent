@@ -103,3 +103,44 @@ async def test_email_reply_check_notifies_without_sending(settings: Settings) ->
     assert note.kind == "email_reply_check"
     assert "gmail" in note.body.lower() or "google" in note.body.lower()
     assert "send" not in note.body.lower() or "did not" in note.body.lower()
+
+
+async def test_worker_can_fetch_and_ack_pending_speech(
+    client: AsyncClient, settings: Settings
+) -> None:
+    """The mid-session proactive path: queue, read, speak, acknowledge."""
+    engine = create_engine(settings)
+    await create_schema(engine)
+    session_factory = create_session_factory(engine)
+    async with session_factory() as session:
+        session.add(
+            Notification(
+                user_id="test-user",
+                kind="follow_up",
+                title="Reply arrived",
+                body="Alex replied about the invoice.",
+                speak_queued=True,
+            )
+        )
+        await session.commit()
+
+    listed = await client.get(
+        "/v1/notifications/pending-speech", params={"user_id": "test-user"}
+    )
+    assert listed.status_code == 200
+    items = listed.json()["items"]
+    assert [item["title"] for item in items] == ["Reply arrived"]
+
+    acked = await client.post(
+        "/v1/notifications/speech-ack",
+        json={"user_id": "test-user", "ids": [items[0]["id"]]},
+    )
+    assert acked.status_code == 200
+
+    # Acknowledged lines must not be spoken twice.
+    again = await client.get(
+        "/v1/notifications/pending-speech", params={"user_id": "test-user"}
+    )
+    assert again.json()["items"] == []
+
+    await engine.dispose()

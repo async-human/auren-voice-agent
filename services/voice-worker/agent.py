@@ -25,6 +25,7 @@ from livekit.plugins import openai, silero
 from memory import (
     TranscriptBuffer,
     ack_speech,
+    fetch_pending_speech,
     distill_with_llm,
     fetch_context,
     flush_session,
@@ -68,9 +69,21 @@ STT_CONFIGS = {
 }
 LLM_BASE_URL = require_env("LLM_BASE_URL").rstrip("/")
 LLM_MODEL = os.getenv("LLM_MODEL", "qwen3:8b")
+# Any OpenAI-compatible endpoint works, so switching to a hosted tool-calling
+# model is a base URL and a key rather than a code change. Local runtimes ignore
+# the key, hence the harmless default.
+LLM_API_KEY = os.getenv("LLM_API_KEY", "ollama")
 CHATTERBOX_BASE_URL = require_env("CHATTERBOX_BASE_URL").rstrip("/")
 CHATTERBOX_MODEL = os.getenv("CHATTERBOX_MODEL", "chatterbox-turbo")
 CHATTERBOX_VOICE = os.getenv("CHATTERBOX_VOICE", "Olivia.wav")
+# Chatterbox already speaks the OpenAI audio API, so any compatible hosted
+# voice swaps in through these without touching the synthesis path. They default
+# to the Chatterbox values, which keeps existing deployments unchanged.
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "chatterbox")
+TTS_BASE_URL = os.getenv("TTS_BASE_URL", CHATTERBOX_BASE_URL).rstrip("/")
+TTS_MODEL = os.getenv("TTS_MODEL", CHATTERBOX_MODEL)
+TTS_VOICE = os.getenv("TTS_VOICE", CHATTERBOX_VOICE)
+TTS_API_KEY = os.getenv("TTS_API_KEY", "local")
 CHATTERBOX_TIMEOUT_SECONDS = max(
     10.0, float(os.getenv("CHATTERBOX_TIMEOUT_SECONDS", "30"))
 )
@@ -95,9 +108,19 @@ TOOL_FILLER_DELAY_SECONDS = max(
 TOOL_FILLER_MIN_GAP_SECONDS = max(
     1.0, float(os.getenv("TOOL_FILLER_MIN_GAP_SECONDS", "8"))
 )
+PROACTIVE_SPEECH_ENABLED = os.getenv("PROACTIVE_SPEECH_ENABLED", "true").lower() in {
+    "1",
+    "true",
+    "yes",
+}
+PROACTIVE_POLL_SECONDS = max(5.0, float(os.getenv("PROACTIVE_POLL_SECONDS", "20")))
 LLM_MAX_COMPLETION_TOKENS = max(64, int(os.getenv("LLM_MAX_COMPLETION_TOKENS", "220")))
 # Qwen3 defaults to "thinking" which can burn minutes of tokens before speech.
-LLM_DISABLE_THINKING = os.getenv("LLM_DISABLE_THINKING", "true").lower() in {
+# Qwen3 via Ollama needs an explicit opt-out; hosted models reject the field, so
+# default it off whenever a key is supplied.
+LLM_DISABLE_THINKING = os.getenv(
+    "LLM_DISABLE_THINKING", "false" if os.getenv("LLM_API_KEY") else "true"
+).lower() in {
     "1",
     "true",
     "yes",
@@ -198,6 +221,16 @@ async def _iter_tts_segments(text: AsyncIterable[str]) -> AsyncIterator[str]:
         first_segment_max_chars=CHATTERBOX_FIRST_SEGMENT_MAX_CHARS,
     ):
         yield segment
+
+
+
+async def _cancel_task(task: asyncio.Task) -> None:
+    """Stop a background task and wait for it to unwind."""
+    task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):  # noqa: BLE001
+        pass
 
 
 def _decode_audio_frames(audio_bytes: bytes) -> list[rtc.AudioFrame]:
@@ -673,11 +706,11 @@ class Auren(Agent):
                 for attempt in range(1, CHATTERBOX_RETRY_ATTEMPTS + 1):
                     try:
                         response = await client.post(
-                            f"{CHATTERBOX_BASE_URL}/audio/speech",
+                            f"{TTS_BASE_URL}/audio/speech",
                             json={
-                                "model": CHATTERBOX_MODEL,
+                                "model": TTS_MODEL,
                                 "input": spoken_text,
-                                "voice": CHATTERBOX_VOICE,
+                                "voice": TTS_VOICE,
                                 # WAV avoids an unnecessary lossy encode/decode hop.
                                 "response_format": "wav",
                             },
@@ -718,7 +751,7 @@ class Auren(Agent):
                         logging.exception(
                             "Chatterbox TTS request failed attempt=%d model=%s",
                             attempt,
-                            CHATTERBOX_MODEL,
+                            TTS_MODEL,
                         )
 
                     if attempt < CHATTERBOX_RETRY_ATTEMPTS:
@@ -954,7 +987,7 @@ async def auren_session(ctx: agents.JobContext):
         llm=openai.LLM(
             model=LLM_MODEL,
             base_url=LLM_BASE_URL,
-            api_key="ollama",
+            api_key=LLM_API_KEY,
             # Voice replies should stay short; long generations feel like hangups.
             max_completion_tokens=LLM_MAX_COMPLETION_TOKENS,
             temperature=0.6,
@@ -964,10 +997,10 @@ async def auren_session(ctx: agents.JobContext):
         # The custom tts_node above owns synthesis. Keeping this configured
         # preserves LiveKit's audio-output capability detection.
         tts=openai.TTS(
-            model=CHATTERBOX_MODEL,
-            voice=CHATTERBOX_VOICE,
-            base_url=CHATTERBOX_BASE_URL,
-            api_key="local",
+            model=TTS_MODEL,
+            voice=TTS_VOICE,
+            base_url=TTS_BASE_URL,
+            api_key=TTS_API_KEY,
             response_format="wav",
         ),
     )
@@ -1080,11 +1113,65 @@ async def auren_session(ctx: agents.JobContext):
         except Exception:
             logging.exception(
                 "Greeting TTS failed (model=%s). Session continues so the user can still talk.",
-                CHATTERBOX_MODEL,
+                TTS_MODEL,
             )
 
     # Never block the session on greeting audio.
     asyncio.create_task(_speak_greeting())
+
+    if gateway is not None and PROACTIVE_SPEECH_ENABLED:
+
+        def _session_is_idle() -> bool:
+            """Only interject in a genuine lull.
+
+            Speaking over the user, or over the agent's own turn, is far worse
+            than delivering the update a few seconds later.
+            """
+            if session.current_speech is not None:
+                return False
+            user_state = getattr(session, "user_state", None)
+            if user_state is not None and str(user_state) != "listening":
+                return False
+            agent_state = getattr(session, "agent_state", None)
+            return agent_state is None or str(agent_state) in {"listening", "initializing"}
+
+        async def _deliver_proactive_speech() -> None:
+            """Speak background results during the session, not just at greeting.
+
+            Queued lines already cleared quiet hours and the interruption budget
+            when the notification was created, so the only question left here is
+            whether now is a polite moment.
+            """
+            while True:
+                await asyncio.sleep(PROACTIVE_POLL_SECONDS)
+                try:
+                    if not _session_is_idle():
+                        continue
+                    items = await fetch_pending_speech(gateway.client, user_id)
+                    if not items:
+                        continue
+                    delivered: list[str] = []
+                    for item in items:
+                        if not _session_is_idle():
+                            break
+                        line = str(item.get("body") or item.get("title") or "").strip()
+                        if not line:
+                            continue
+                        await session.say(line, allow_interruptions=True)
+                        delivered.append(str(item.get("id")))
+                    # Acknowledge only what was actually spoken, so a failure
+                    # leaves the rest queued for the next poll.
+                    if delivered:
+                        await ack_speech(gateway.client, user_id, delivered)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logging.exception("Proactive speech poll failed; session continues")
+
+        proactive_task = asyncio.create_task(_deliver_proactive_speech())
+        ctx.add_shutdown_callback(
+            lambda: _cancel_task(proactive_task)
+        )
 
 
 if __name__ == "__main__":

@@ -233,6 +233,28 @@ async def flush_session(
         return False
 
 
+async def fetch_pending_speech(
+    client: httpx.AsyncClient, user_id: str
+) -> list[dict[str, str]]:
+    """Proactive lines queued since the session started.
+
+    Returns an empty list on any failure: a background poll must never be able
+    to disturb a live conversation.
+    """
+    try:
+        response = await client.get(
+            "/v1/notifications/pending-speech", params={"user_id": user_id}
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, ValueError, TypeError) as error:
+        logger.warning("Could not load pending speech: %s", error)
+        return []
+    if not payload.get("ok"):
+        return []
+    return [item for item in (payload.get("items") or []) if isinstance(item, dict)]
+
+
 async def ack_speech(
     client: httpx.AsyncClient, user_id: str, ids: list[str]
 ) -> None:

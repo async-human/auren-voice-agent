@@ -72,6 +72,27 @@ async def dismiss_one(
     return {"ok": True, "id": row.id, "status": row.status}
 
 
+@worker_router.get("/pending-speech")
+async def pending_speech(
+    user_id: str = Query(..., min_length=1, max_length=128),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Queued proactive lines for a live session.
+
+    Quiet hours and the interruption budget are enforced when a notification is
+    created, so anything returned here has already cleared policy and is safe to
+    speak as soon as the session is idle.
+    """
+    rows = await notification_service.pending_speech(session, user_id)
+    return {
+        "ok": True,
+        "items": [
+            {"id": row.id, "kind": row.kind, "title": row.title, "body": row.body}
+            for row in rows
+        ],
+    }
+
+
 @worker_router.post("/speech-ack")
 async def speech_ack(
     payload: SpeechAckRequest,
