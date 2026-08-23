@@ -29,7 +29,9 @@ from memory import (
     fetch_context,
     flush_session,
 )
+from filler import FillerSpeaker
 from screen_reader import ScreenReader
+from speech_text import iter_speech_segments, normalize_for_speech
 from session_state import SessionTracker
 from skills import load_agent_skills
 from stt_provider import (
@@ -75,7 +77,24 @@ CHATTERBOX_TIMEOUT_SECONDS = max(
 CHATTERBOX_MAX_SEGMENT_CHARS = max(
     60, int(os.getenv("CHATTERBOX_MAX_SEGMENT_CHARS", "120"))
 )
+# The opening chunk may break at a clause, so keep it short: first audio a beat
+# earlier is worth more than a tidier opening phrase.
+CHATTERBOX_FIRST_SEGMENT_MAX_CHARS = max(
+    30, int(os.getenv("CHATTERBOX_FIRST_SEGMENT_MAX_CHARS", "70"))
+)
 CHATTERBOX_RETRY_ATTEMPTS = max(1, int(os.getenv("CHATTERBOX_RETRY_ATTEMPTS", "1")))
+TOOL_FILLER_ENABLED = os.getenv("TOOL_FILLER_ENABLED", "true").lower() in {
+    "1",
+    "true",
+    "yes",
+}
+# Below this, a tool is fast enough that acknowledging it just adds a beat.
+TOOL_FILLER_DELAY_SECONDS = max(
+    0.2, float(os.getenv("TOOL_FILLER_DELAY_SECONDS", "0.7"))
+)
+TOOL_FILLER_MIN_GAP_SECONDS = max(
+    1.0, float(os.getenv("TOOL_FILLER_MIN_GAP_SECONDS", "8"))
+)
 LLM_MAX_COMPLETION_TOKENS = max(64, int(os.getenv("LLM_MAX_COMPLETION_TOKENS", "220")))
 # Qwen3 defaults to "thinking" which can burn minutes of tokens before speech.
 LLM_DISABLE_THINKING = os.getenv("LLM_DISABLE_THINKING", "true").lower() in {
@@ -180,39 +199,21 @@ TOOL_INSTRUCTIONS = (
 
 WORKFLOW_PLAYBOOKS = load_agent_skills()
 
-_EMOJI_RE = re.compile("[\U0001f300-\U0001faff\u2600-\u27bf\u200d\ufe0f]")
 
 
 def _clean_assistant_text(text: str) -> str:
-    cleaned = _EMOJI_RE.sub("", text)
-    cleaned = re.sub(r"\s+([,.;!?])", r"\1", cleaned)
-    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    """Normalize one already-complete string for speech."""
+    return normalize_for_speech(text)
 
 
 async def _iter_tts_segments(text: AsyncIterable[str]) -> AsyncIterator[str]:
-    """Yield sentence-sized text so Chatterbox can begin before the LLM finishes."""
-    buffer = ""
-    async for chunk in text:
-        buffer += chunk
-        while buffer:
-            sentence = re.search(r"(?<=[.!?])(?:\s+|$)", buffer)
-            if sentence and sentence.end() <= CHATTERBOX_MAX_SEGMENT_CHARS:
-                split_at = sentence.end()
-            elif len(buffer) >= CHATTERBOX_MAX_SEGMENT_CHARS:
-                split_at = buffer.rfind(" ", 0, CHATTERBOX_MAX_SEGMENT_CHARS + 1)
-                if split_at <= 0:
-                    split_at = CHATTERBOX_MAX_SEGMENT_CHARS
-            else:
-                break
-
-            segment = _clean_assistant_text(buffer[:split_at])
-            buffer = buffer[split_at:].lstrip()
-            if segment:
-                yield segment
-
-    final = _clean_assistant_text(buffer)
-    if final:
-        yield final
+    """Yield normalized, speakable chunks so Chatterbox starts before the LLM ends."""
+    async for segment in iter_speech_segments(
+        text,
+        max_chars=CHATTERBOX_MAX_SEGMENT_CHARS,
+        first_segment_max_chars=CHATTERBOX_FIRST_SEGMENT_MAX_CHARS,
+    ):
+        yield segment
 
 
 def _decode_audio_frames(audio_bytes: bytes) -> list[rtc.AudioFrame]:
@@ -850,6 +851,7 @@ async def auren_session(ctx: agents.JobContext):
             TOOL_GATEWAY_TOKEN,
             TOOL_GATEWAY_TIMEOUT_SECONDS,
             on_event=publish_tool_activity,
+            slow_tool_delay=TOOL_FILLER_DELAY_SECONDS,
         )
         tools = build_tools(gateway, user_id)
         memory_context = await fetch_context(gateway.client, user_id)
@@ -1068,6 +1070,20 @@ async def auren_session(ctx: agents.JobContext):
             text_output=room_io.TextOutputOptions(sync_transcription=False),
         ),
     )
+
+    if gateway is not None and TOOL_FILLER_ENABLED:
+        filler = FillerSpeaker(
+            lambda phrase: session.say(phrase, allow_interruptions=True),
+            min_gap_seconds=TOOL_FILLER_MIN_GAP_SECONDS,
+        )
+
+        async def _speak_filler(tool_name: str) -> None:
+            # Never talk over the user or over speech already in flight.
+            if session.current_speech is not None:
+                return
+            await filler.announce(tool_name)
+
+        gateway.set_slow_tool_handler(_speak_filler)
 
     async def _speak_greeting() -> None:
         try:

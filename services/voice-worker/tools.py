@@ -7,6 +7,7 @@ keeps the GPU pod a replaceable inference runtime.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -20,6 +21,7 @@ from livekit.agents import ToolError, function_tool
 logger = logging.getLogger("auren.tools")
 ToolEventValue = Any
 ToolEventHandler = Callable[[dict[str, ToolEventValue]], Awaitable[None]]
+SlowToolHandler = Callable[[str], Awaitable[None]]
 
 _PUBLIC_TEXT_LIMIT = 280
 
@@ -214,6 +216,7 @@ class ToolGateway:
         token: str | None,
         timeout: float = 45.0,
         on_event: ToolEventHandler | None = None,
+        slow_tool_delay: float = 0.7,
     ) -> None:
         headers = {"Content-Type": "application/json"}
         if token:
@@ -224,6 +227,9 @@ class ToolGateway:
             timeout=timeout,
         )
         self._on_event = on_event
+        # Set after the AgentSession exists, since filler needs somewhere to speak.
+        self._on_slow_tool: SlowToolHandler | None = None
+        self._slow_tool_delay = slow_tool_delay
         self._pending_invocations: dict[
             str, tuple[str, str, dict[str, ToolEventValue]]
         ] = {}
@@ -236,8 +242,39 @@ class ToolGateway:
     def client(self) -> httpx.AsyncClient:
         return self._client
 
+    def set_slow_tool_handler(self, handler: SlowToolHandler | None) -> None:
+        """Attach the callback that speaks filler once a call looks slow."""
+        self._on_slow_tool = handler
+
+    async def _announce_when_slow(self, tool: str) -> None:
+        """Wait out the delay, then report the call as slow.
+
+        Cancelled by `invoke` the moment the tool returns, so a fast tool never
+        produces speech.
+        """
+        handler = self._on_slow_tool
+        if handler is None:
+            return
+        try:
+            await asyncio.sleep(self._slow_tool_delay)
+            await handler(tool)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - filler must never fail a tool call
+            logger.debug("Slow-tool announcement failed for %s", tool, exc_info=True)
+
     async def invoke(self, tool: str, user_id: str, arguments: dict[str, Any]) -> str:
         """Run a tool and return a sentence the model can speak."""
+        slow_timer: asyncio.Task[None] | None = None
+        if self._on_slow_tool is not None:
+            slow_timer = asyncio.create_task(self._announce_when_slow(tool))
+        try:
+            return await self._invoke(tool, user_id, arguments)
+        finally:
+            if slow_timer is not None:
+                slow_timer.cancel()
+
+    async def _invoke(self, tool: str, user_id: str, arguments: dict[str, Any]) -> str:
         invocation_id = uuid.uuid4().hex
         started_at = time.monotonic()
         public_context = self._public_event_context(tool, arguments)
